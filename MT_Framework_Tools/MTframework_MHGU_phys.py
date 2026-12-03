@@ -61,10 +61,10 @@ def find_entry(entries, magic):
             return e
     return None
 
-def import_arc_file(path):
-    with open(path, 'rb') as f:
-        data = f.read()
-    entries = arc_entries(data)
+def import_arc_file(path, *, entries=None):
+    if entries is None:
+        with open(path, 'rb') as f:
+            entries = arc_entries(f.read())
     mod = find_entry(entries, MOD_MAGIC)
     if mod is None:
         raise ValueError('这个 arc 里没有 .mod')
@@ -78,7 +78,7 @@ def import_arc_file(path):
 
 LAST_CTC_FILTER = None
 
-def export_arc(context, arc_path, mod_path, mod_bytes, dst=None, *, report=None):
+def export_arc(context, arc_path, mod_path, mod_bytes, dst=None, *, report=None, atlas_image=None):
     with open(arc_path, 'rb') as f:
         entries = arc_entries(f.read())
     mod = find_entry(entries, MOD_MAGIC)
@@ -229,9 +229,16 @@ def export_arc(context, arc_path, mod_path, mod_bytes, dst=None, *, report=None)
             ctc['raw'] = zlib.compress(ctc_bytes, 9)
             ctc['flag'] = (ctc['flag'] & 0xFF000000) | (len(ctc_bytes) & 0xFFFFFF)
         else:
-            entries.append(dict(name=mod['name'], hash=CTC_HASH,
-                                flag=0x40000000 | (len(ctc_bytes) & 0xFFFFFF),
-                                raw=zlib.compress(ctc_bytes, 9), body=ctc_bytes))
+            insert = next((i for i, entry in enumerate(entries)
+                           if entry['body'][:4] in (b'CCL\0', b'XFS\0')), len(entries))
+            entries.insert(insert, dict(name=mod['name'], hash=CTC_HASH,
+                                        flag=0x40000000 | (len(ctc_bytes) & 0xFFFFFF),
+                                        raw=zlib.compress(ctc_bytes, 9), body=ctc_bytes))
+    if atlas_image is not None:
+        from .MTframework_MHGU_atlas_bind import bind_atlas
+        from .MTframework_MHGU_tex import encode_tex, image_to_rgba
+        resource = bind_atlas(entries, encode_tex(image_to_rgba(atlas_image), 0x17))
+        print('[MT] 已绑定 ARC 图集', resource)
     out = arc_build(entries)
     if not dst:
         dst = arc_path + '.new'
@@ -264,7 +271,7 @@ def recalled_arc(context):
 
 try:
     import bpy
-    from bpy.props import StringProperty
+    from bpy.props import BoolProperty, StringProperty
     from bpy.types import Operator
 except Exception:
     bpy = None
@@ -272,9 +279,12 @@ except Exception:
 def _apply(operator, context, filepath):
     sidecar_source = filepath
     low = filepath.lower()
+    entries = None
     if low.endswith('.arc'):
         try:
-            tmp, ctc, arc = import_arc_file(filepath)
+            with open(filepath, 'rb') as stream:
+                entries = arc_entries(stream.read())
+            tmp, ctc, arc = import_arc_file(filepath, entries=entries)
         except Exception as e:
             operator.report({'ERROR'}, '解析 arc 失败: %s' % e)
             return False
@@ -289,7 +299,27 @@ def _apply(operator, context, filepath):
         return False
     from .MTframework_MHGU_import import import_mod_file
     props = context.scene.MT_Framework_Props
-    import_mod_file(filepath, props.game_fix, sidecar_source=sidecar_source)
+    preview = entries is not None and getattr(operator, 'preview_textures', True)
+    before = set(context.scene.objects) if preview else set()
+    if import_mod_file(filepath, props.game_fix, sidecar_source=sidecar_source) != {'FINISHED'}:
+        return False
+    if preview:
+        from .MTframework_MHGU_arc_preview import bind_arc_preview
+
+        meshes = [obj for obj in context.scene.objects if obj.type == 'MESH' and obj not in before]
+        try:
+            count, missing = bind_arc_preview(entries, meshes, sidecar_source)
+            if count and context.screen:
+                for area in context.screen.areas:
+                    if area.type == 'VIEW_3D' and area.spaces.active.shading.type == 'SOLID':
+                        area.spaces.active.shading.color_type = 'TEXTURE'
+            if count:
+                operator.report({'INFO'}, '已为 %d 个分件绑定基础贴图' % count)
+            if missing:
+                print('[MT] 未绑定的 TEX:', '；'.join(missing))
+                operator.report({'WARNING'}, '%d 张 TEX 无法预览，详情见控制台' % len(missing))
+        except (ValueError, RuntimeError, struct.error, ImportError) as exc:
+            operator.report({'WARNING'}, '模型已导入，贴图预览失败：%s' % exc)
     context.scene['MT_CtcCustom'] = False
     return True
 
@@ -420,7 +450,7 @@ def _ensure_template(operator, context):
         operator.report({'ERROR'}, '物理模板同步失败：%s' % e)
         return False
 
-def _export(operator, context, filepath, *, expect_atlas_uv=False):
+def _export(operator, context, filepath, *, expect_atlas_uv=False, atlas_image=None):
 
     try:
         if bpy.context.mode != 'OBJECT':
@@ -695,7 +725,8 @@ def _export(operator, context, filepath, *, expect_atlas_uv=False):
                 dst = filepath
             else:
                 dst = os.path.splitext(filepath)[0] + '.arc'
-            new_arc = export_arc(context, arc_path, out, mod_bytes, dst, report=operator.report)
+            new_arc = export_arc(context, arc_path, out, mod_bytes, dst, report=operator.report,
+                                 atlas_image=atlas_image)
             _tail_target = new_arc
             if want_arc:
 
@@ -739,6 +770,7 @@ if bpy is not None:
 
         filepath: StringProperty(subtype='FILE_PATH')
         filter_glob: StringProperty(default="*.arc", options={'HIDDEN'})
+        preview_textures: BoolProperty(name='读取贴图预览', default=True)
 
         def execute(self, context):
             if not self.filepath or not self.filepath.lower().endswith('.arc'):

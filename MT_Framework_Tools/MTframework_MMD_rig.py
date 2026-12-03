@@ -5,7 +5,9 @@ import unicodedata
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
-from .MTframework_MMD_body import _linked_meshes, _weight_slots, mmd_body_bones, mt_body_bones
+from .MTframework_MMD_body import (
+    _linked_meshes, _name_key, _weight_slots, aligned_pelvis, mmd_body_bones, mt_body_bones,
+)
 from .MTframework_MMD import is_finger_name, mmd_name_to_mhgu_bone
 
 MMD_BONE_MAP = "MT_MmdBoneMap"
@@ -34,12 +36,39 @@ def _digit(bone):
             return digit
     return None
 
+def _joint_number(bone, digit):
+    name = _DIGIT_PREFIX.sub("", unicodedata.normalize("NFKC", bone.name).casefold())
+    name = re.sub(r"[._ -][lr]$|[._ -](?:left|right)$", "", name)
+    aliases = next(names for kind, names in _DIGITS if kind == digit)
+    for alias in aliases:
+        if name.startswith(alias):
+            segment = name[len(alias):].strip("._ -")
+            segment = re.sub(r"^finger[._ -]*", "", segment)
+            if segment.isdecimal() and int(segment) <= 9:
+                return int(segment)
+            return {"": 0, "proximal": 1, "intermediate": 2, "distal": 3}.get(segment)
+    return None
+
 def _hand_digits(wrist):
-    digits = {}
+    candidates = {}
     for bone in wrist.children_recursive:
         digit = _digit(bone)
-        if digit:
-            digits.setdefault(digit, []).append(bone)
+        if digit and bone.use_deform:
+            segment = _joint_number(bone, digit)
+            if segment is not None:
+                candidates.setdefault(digit, []).append((segment, bone))
+    digits = {}
+    for digit, entries in candidates.items():
+        entries.sort(key=lambda entry: entry[0])
+        chain = []
+        for segment, bone in entries:
+            if not chain or (segment > chain[-1][0] and chain[-1][1] in bone.parent_recursive
+                             and (bone.head_local - chain[-1][1].head_local).length > 1e-6):
+                chain.append((segment, bone))
+
+        if digit != "thumb" and len(chain) >= 4 and chain[0][0] == 0:
+            chain = chain[1:]
+        digits[digit] = [bone for _, bone in chain]
     return digits
 
 def _knuckles(digits):
@@ -73,33 +102,22 @@ def _finger_transforms(wrist, left, strength, wrist_lift, thumb_lower, up):
 
     hand = _pitch(wrist.head_local, forward, up, wrist_lift)
     transforms = {wrist.name: hand}
-    thumb = next((b for b in digits.get("thumb", ()) if b.use_deform), None)
     turns = {}
+    for digit, bones in digits.items():
+        for step, bone in enumerate(bones):
+            direction = (bones[step + 1].head_local - bone.head_local
+                         if step + 1 < len(bones) else bone.tail_local - bone.head_local)
+            if digit == "thumb":
+                if step == 0:
+                    down = hand.to_3x3().transposed() @ -up
+                    turns[bone.name] = _pitch(bone.head_local, direction, down, thumb_lower)
+            else:
+                angle = _FLEXION[digit][min(step, 2)] * strength
+                turns[bone.name] = _pitch(bone.head_local, direction, normal, angle)
     for bone in wrist.children_recursive:
-        digit = _digit(bone)
-        parent = bone.parent
-        base = transforms[parent.name]
-        if bone == thumb:
-            down = base.to_3x3().transposed() @ -up
-            transforms[bone.name] = base @ _pitch(
-                bone.head_local, bone.tail_local - bone.head_local, down, thumb_lower)
-            continue
-        if digit is None or digit == "thumb" or not bone.use_deform:
-            transforms[bone.name] = base
-            continue
-        step = turns.get(parent.name, 0) if _digit(parent) == digit else 0
-        turns[bone.name] = step + 1
-        if re.search(r'先|(?:tip|end)[._ -]?[lr]?$', bone.name, re.IGNORECASE):
-            transforms[bone.name] = base
-            continue
-        angles = _FLEXION[digit]
-        angle = angles[min(step, len(angles) - 1)] * strength
-        axis = (bone.tail_local - bone.head_local).cross(normal)
-        if axis.length < 1e-7:
-            transforms[bone.name] = base
-            continue
-        bend = Quaternion(axis.normalized(), math.radians(angle))
-        transforms[bone.name] = base @ _around_joint(bone.head_local, bend)
+        base = transforms[bone.parent.name]
+        turn = turns.get(bone.name)
+        transforms[bone.name] = base @ turn if turn is not None else base
     return transforms
 
 def _edit_arm(context, arm, apply):
@@ -234,10 +252,21 @@ def bake_grip(context, mmd, strength, wrist_lift, thumb_lower):
     source = mmd_body_bones(mmd)
     up = mmd.matrix_world.to_quaternion().inverted() @ _UP
     transforms = {}
+    auxiliary = _body_auxiliary_weights(mmd, source)
     for slot in (15, 19):
         wrist = source.get(slot)
         if wrist:
-            transforms.update(_finger_transforms(wrist, slot == 19, strength, wrist_lift, thumb_lower, up))
+            hand = _finger_transforms(wrist, slot == 19, strength, wrist_lift, thumb_lower, up)
+            if not hand:
+                continue
+            transforms.update(hand)
+            hand_rotation = hand[wrist.name].to_quaternion()
+            ancestors = {bone.name for bone in wrist.parent_recursive}
+            for name, blend in auxiliary.items():
+                influence = dict(blend).get(slot, 0.0)
+                if influence and name not in ancestors and name not in transforms:
+                    turn = Quaternion().slerp(hand_rotation, influence)
+                    transforms[name] = _around_joint(wrist.head_local, turn)
     if not transforms:
         raise ValueError("找不到可确定掌面方向的食指、小指和手腕骨")
     vertices = _bake_rest_rotations(context, mmd, transforms)
@@ -246,6 +275,84 @@ def bake_grip(context, mmd, strength, wrist_lift, thumb_lower):
 
 MMD_FACE_OVERRIDES = "MT_MmdFaceOverrides"
 MMD_FOLD_OVERRIDES = "MT_MmdFoldOverrides"
+MMD_HEAD_SURFACES = "MT_MmdHeadSurfaces"
+MMD_KEEP_FRINGE = "MT_MmdKeepFringe"
+
+_AUXILIARY_ARM = (
+    (r"(?:腕(?:自動)?[捩捻]り?|(?:z ?)?(?:upper ?)?arm ?twist)\d*", 13, None, 0.0),
+    (r"(?:手(?:自動)?[捩捻]り?|(?:z ?)?(?:hand|forearm|lower ?arm) ?twist)\d*", 14, None, 0.0),
+    (r"(?:手首補助|wrist ?helper)\d*", 14, 15, 0.5),
+    (r"(?:ひじ補助|elbow ?helper)\d*", 13, 14, 0.5),
+    (r"(?:ひざ補助|knee ?helper)\d*", 2, 3, 0.5),
+)
+
+_LIMB_DRIVERS = (
+    (r"(?:c )?(?:upper )?arm (?:stretch|twist offset)\d*", 13),
+    (r"(?:c )?(?:forearm|lower arm) (?:stretch|twist offset)\d*", 14),
+    (r"(?:c )?(?:thumb|index|middle|ring|little|pinky|pinkie)\d* base", 15),
+    (r"(?:c )?thigh (?:stretch|twist(?: offset)?)\d*", 2),
+    (r"(?:c )?(?:leg|lower leg|calf|shin) (?:stretch|twist(?: offset)?)\d*", 3),
+)
+_TRUNK_DRIVERS = (
+    (r"duzi|vag|vagina(?:[ .](?:bone[ .])?\d+)?(?:[.][lr])?|anus[ .]control", (1,)),
+    (r"spine(?:[ .]\d+)(?:[ .]x)?|上半身[3-9]\d*|(?:chest|spine) helper", (8, 9)),
+    (r"首(?:部)?補助|neck (?:helper|aux)", (10,)),
+    (r"頭(?:部)?(?:補助|辅助|輔助)|head(?: (?:helper|aux|deform|driver)|[.]x)", (11,)),
+)
+
+def _body_auxiliary_weights(mmd, source):
+    from .MTframework_MMD import _SWAP_INDEX
+
+    side_slots = {}
+    for slot in (15, 19):
+        wrist = source.get(slot)
+        if wrist:
+            key = _name_key(unicodedata.normalize("NFKC", wrist.name))
+            side = re.search(r"(?:^right |[.]r$)|(?:^left |[.]l$)", key)
+            if side:
+                side_slots["r" if side[0].startswith("r") or side[0].endswith(".r") else "l"] = slot
+    fixed = {bone.name: slot for slot, bone in source.items()}
+    weights = {}
+    for bone in mmd.data.bones:
+        name = unicodedata.normalize("NFKC", bone.name).casefold()
+        name = re.sub(r"^(?:_?(?:dummy|shadow)[._ -]+)+", "", name)
+        name = re.sub(r"\.\d{3}$", "", name)
+        key = _name_key(name)
+        key = re.sub(r"^(left|right)[ .-]+(.+)$", lambda m: m[2] + "." + m[1][0], key)
+        if bone.name in fixed:
+            continue
+        ancestor = next((fixed[parent.name] for parent in bone.parent_recursive
+                         if parent.name in fixed), None)
+        if any(ancestor in slots and re.fullmatch(pattern, key)
+               for pattern, slots in _TRUNK_DRIVERS):
+            weights[bone.name] = ((ancestor, 1.0),)
+            continue
+        palm = re.fullmatch(r"(?:def[- .])?palm(?:[. -][0-9]+)?[.]([lr])(?:[.][0-9]+)?", key)
+        if palm:
+            slot = side_slots.get(palm[1])
+            if slot is not None and source[slot] in bone.parent_recursive:
+                weights[bone.name] = ((slot, 1.0),)
+            continue
+        match = re.fullmatch(r"(.+)[.]([lr])", key)
+        if not match or match[2] not in side_slots:
+            continue
+        left = side_slots[match[2]] == 19
+        driver = re.sub(r"^def[- .]", "", match[1])
+        for pattern, slot in _LIMB_DRIVERS:
+            slot = _SWAP_INDEX[slot] if left else slot
+            if ancestor == slot and re.fullmatch(pattern, driver):
+                weights[bone.name] = ((slot, 1.0),)
+                break
+        for pattern, a, b, factor in _AUXILIARY_ARM:
+            if not re.fullmatch(pattern, re.sub(r"[ .-]+(?=\d+$)", "", match[1])):
+                continue
+            if left:
+                a = _SWAP_INDEX[a]
+                b = _SWAP_INDEX[b] if b is not None else None
+            if a in source and (b is None or b in source):
+                weights[bone.name] = ((a, 1.0),) if b is None else ((a, 1.0-factor), (b, factor))
+            break
+    return weights
 
 _FACE_PARTS = frozenset(
     "eye eyes eyeball eyelid lid eyelash eyelashes brow eyebrow iris pupil mouth "
@@ -254,7 +361,8 @@ _FACE_PARTS = frozenset(
 _FACE_LABELS = frozenset(
     "l r c left right both upper lower top bottom in out inner outer front back "
     "head j bip adj bone root ctrl control rig end tip corner lim ik parent dummy shadow "
-    "joint rt lf md ot up dn line a b".split()
+    "joint rt lf md ot up dn line a b ctr skn above below def c m target aim twist offset "
+    "white sclera helper aux driver return track".split()
 )
 _FACE_CJK = re.compile(
     r"(?:左右|左|右|両|双|雙|上|下|内|內|外|前|後|后|中|額|眉|面|顔|颜|脸|臉|控制|表情)*"
@@ -273,7 +381,119 @@ def face_bone_name(name):
         return False
     return bool(_FACE_CJK.fullmatch(cjk) if cjk else words & _FACE_PARTS)
 
-def mmd_bone_folds(mmd, body, explicit=(), overrides=None):
+def motion_bone_region(names):
+    text = " ".join(re.sub(r"(?<=[a-z])(?=[A-Z])", " ",
+                           unicodedata.normalize("NFKC", name)).casefold()
+                    for name in names)
+    words = set(re.findall(r"[a-z]+", text))
+    if words & {"butt", "buttock", "buttocks", "glute", "glutes", "breast", "bust", "pectoral"} or re.search(r"臀|胸部|乳房", text):
+        return "body_soft"
+    if (words & {"ponytail", "braid", "sidehair", "backhair"}
+            or "hair" in words and words & {"side", "back"}
+            or re.search(r"(?<![a-z])hair[_. -]+[sb](?![a-z])", text)
+            or re.search(r"侧发|側髪|侧髪|側髮|后发|後ろ?髪|馬尾|马尾|(?:^|\s)[侧側][_.\d]", text)):
+        return "hair"
+    if (words & {"ear", "ears", "earring", "earrings", "earphone", "headphone", "headphones"}
+            or re.search(r"耳先|耳机|耳機|耳饰|耳飾|(?:^|\s)耳(?:[_.\d ]|$)", text)):
+        return "ribbon"
+    if words & {"tail", "ribbon", "tassel", "skirt", "cape", "cloak"} or re.search(r"尾巴|裙[摆擺]|丝带|絲帶|披風|披风|流苏", text):
+        if words & {"tail"} or "尾巴" in text:
+            return "tail"
+        return "cloth" if words & {"skirt", "cape", "cloak"} or re.search(r"裙[摆擺]|披風|披风", text) else "ribbon"
+    return None
+
+def bone_aliases(pb):
+    meta = getattr(pb, "mmd_bone", None)
+    return pb.name, getattr(meta, "name_j", ""), getattr(meta, "name_e", "")
+
+def front_hair_bone_name(name):
+    name = unicodedata.normalize("NFKC", name or "")
+    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).casefold()
+    words = set(re.findall(r"[a-z]+", name))
+    if (motion_bone_region((name,))
+            or words & {"clip", "pin", "accessory", "ornament", "tie", "side", "back"}):
+        return False
+    if re.search(r"前[发髪髮]|刘海|瀏海|額髪", name):
+        return True
+    if words & {"bang", "bangs", "fringe", "forelock"}:
+        return True
+    return "hair" in words and bool(words & {"front", "f"})
+
+def front_hair_bones(mmd, head):
+    if head is None:
+        return set()
+    result = set()
+    for pb in mmd.pose.bones:
+        names = bone_aliases(pb)
+        if (head in pb.bone.parent_recursive and not motion_bone_region(names)
+                and any(map(front_hair_bone_name, names))):
+            result.add(pb.name)
+    return result
+
+def head_surface_bones(meshes, mmd, head, *, fringe_only=False):
+    if head is None:
+        return set()
+    import numpy as np
+
+    candidates = {pb.name for pb in mmd.pose.bones if head in pb.bone.parent_recursive}
+    candidates.update(pb.name for pb in mmd.pose.bones
+                      if pb.bone != head and pb.bone not in head.parent_recursive
+                      and face_bone_name(pb.name))
+    on_head, elsewhere = set(), set()
+    for obj in meshes:
+        flags = []
+        for slot in obj.material_slots:
+            mat = slot.material
+            names = ((mat.name, getattr(getattr(mat, "mmd_material", None), "name_j", ""))
+                     if mat else ())
+            facial = any(
+                re.fullmatch(r"(?:eye(?: whites?| sclera)?|eyes|iris|pupil|sclera|mouth|lips?|tongue|teeth|oral)(?: [lr])?",
+                             re.sub(r"[._ -]+", " ", re.sub(r"\.\d{3}$", "", name.casefold())))
+                or re.fullmatch(r"(?:左|右|両|双)?(?:目|眼球|眼白|眼睛|白目|瞳|瞳孔|虹彩|虹膜|口|嘴|口舌|口腔|舌|歯|牙齿)", name)
+                for name in names)
+            fringe = any(map(front_hair_bone_name, names))
+            flags.append(1 if fringe or (facial and not fringe_only) else 2)
+        groups = {g.index: g.name for g in obj.vertex_groups if g.name in candidates}
+        if not groups:
+            continue
+        if 1 in flags:
+            mesh = obj.data
+            counts = np.empty(len(mesh.polygons), dtype=np.int32)
+            slots = np.empty_like(counts)
+            vertices = np.empty(len(mesh.loops), dtype=np.int32)
+            mesh.polygons.foreach_get("loop_total", counts)
+            mesh.polygons.foreach_get("material_index", slots)
+            mesh.loops.foreach_get("vertex_index", vertices)
+            vertex_roles = np.zeros(len(mesh.vertices), dtype=np.uint8)
+            face_roles = np.asarray([*flags, 2], dtype=np.uint8)[np.minimum(slots, len(flags))]
+            np.bitwise_or.at(vertex_roles, vertices, np.repeat(face_roles, counts))
+        else:
+            vertex_roles = [2] * len(obj.data.vertices)
+        for v, role in zip(obj.data.vertices, vertex_roles):
+            for group in v.groups:
+                name = groups.get(group.group)
+                if name is not None and group.weight > 1e-6:
+                    if role & 1:
+                        on_head.add(name)
+                    if role & 2:
+                        elsewhere.add(name)
+    return {name for name in on_head - elsewhere
+            if not motion_bone_region(bone_aliases(mmd.pose.bones[name]))}
+
+def prepare_head_surfaces(mt, mmd, source, meshes):
+    names = head_surface_bones(meshes, mmd, source.get(11))
+    names.difference_update(bone.name for bone in source.values())
+    names.difference_update(mt.get(MMD_KEEP_FRINGE, {}).keys())
+    mt[MMD_HEAD_SURFACES] = dict.fromkeys(sorted(names), 1)
+
+def explicit_head_folds(mt):
+    result = set()
+    for key in (MMD_FACE_OVERRIDES, MMD_HEAD_SURFACES):
+        names = mt.get(key, ())
+        result.update(names.keys() if hasattr(names, "keys") else names)
+    return result
+
+def mmd_bone_folds(mmd, body, explicit=(), overrides=None, *, keep_fringe=()):
     fixed = {bone.name for bone in body.values()}
     explicit = set(explicit.keys() if hasattr(explicit, "keys") else explicit)
     invalid = (explicit - set(mmd.data.bones.keys())) | (explicit & fixed)
@@ -284,21 +504,37 @@ def mmd_bone_folds(mmd, body, explicit=(), overrides=None):
         raise ValueError("请确认 MMD 头骨后再指定面部骨")
     if explicit and any(bone.name in explicit for bone in head.parent_recursive):
         raise ValueError("头骨的父级不能作为面部骨归并")
-    face, auxiliary = set(explicit), set()
+    mobile = {pb.name for pb in mmd.pose.bones if motion_bone_region(bone_aliases(pb))}
+    keep_fringe = set(keep_fringe.keys() if hasattr(keep_fringe, "keys") else keep_fringe)
+    face = front_hair_bones(mmd, head) - fixed - keep_fringe
+    auxiliary = set()
+    body_helpers = _body_auxiliary_weights(mmd, body)
     for pb in mmd.pose.bones:
         if pb.name in fixed or pb.parent is None:
             continue
-        meta = getattr(pb, "mmd_bone", None)
-        names = (pb.name, getattr(meta, "name_j", ""), getattr(meta, "name_e", ""))
-        if head is not None and head in pb.bone.parent_recursive and any(map(face_bone_name, names)):
+        names = bone_aliases(pb)
+        if (pb.name not in mobile and head is not None and head in pb.bone.parent_recursive
+                and any(map(face_bone_name, names))):
             face.add(pb.name)
         name = unicodedata.normalize("NFKC", pb.name)
         name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).casefold()
-        if (not pb.bone.use_deform or getattr(pb, "is_mmd_shadow_bone", False)
+        if pb.name not in body_helpers and (
+                not pb.bone.use_deform or getattr(pb, "is_mmd_shadow_bone", False)
                 or name.startswith(("_dummy_", "_shadow_"))
                 or re.search(r"(?<![a-z])ik(?![a-z])", name)):
             auxiliary.add(pb.name)
 
+    for bone in mmd.data.bones:
+        if bone.name in fixed or bone.name in mobile:
+            continue
+        for parent in bone.parent_recursive:
+            if parent.name in mobile or parent.name in fixed:
+                break
+            if parent.name in face:
+                face.add(bone.name)
+                break
+    face.update(explicit)
+    face.difference_update(keep_fringe)
     folds = {name: head.name for name in face}
     for name in auxiliary - face:
         parent = mmd.data.bones[name].parent
@@ -331,22 +567,35 @@ def mmd_weight_targets(mt, mmd, source, target, swap_lr):
         return resolved
     resolved.update({src: dest for src, dest in dict(mt.get(MMD_BONE_MAP, {})).items()
                      if dest in mt.data.bones})
-    folds = mmd_bone_folds(mmd, source, mt.get(MMD_FACE_OVERRIDES, ()),
-                           mt.get(MMD_FOLD_OVERRIDES))
+    for name, weights in _body_auxiliary_weights(mmd, source).items():
+        slot = max(weights, key=lambda row: row[1])[0]
+        if slot in target:
+            resolved[name] = target[slot].name
+    folds = mmd_bone_folds(mmd, source, explicit_head_folds(mt),
+                           mt.get(MMD_FOLD_OVERRIDES), keep_fringe=mt.get(MMD_KEEP_FRINGE, ()))
     for name, parent in folds.items():
         if parent in resolved:
             resolved[name] = resolved[parent]
     return resolved
 
-def migrate_bones(context, mt, mmd, pelvis_name, swap_lr):
+def mmd_skin_targets(mt, mmd, source, target, swap_lr):
+    resolved = {name: ((dest, 1.0),) for name, dest in
+                mmd_weight_targets(mt, mmd, source, target, swap_lr).items()}
+    overrides = mt.get(MMD_FOLD_OVERRIDES, {})
+    previous = mt.get(MMD_BONE_SOURCE)
+    if previous in (None, mmd):
+        for name, weights in _body_auxiliary_weights(mmd, source).items():
+            if name not in overrides and all(slot in target for slot, _ in weights):
+                resolved[name] = tuple((target[slot].name, weight) for slot, weight in weights)
+    return resolved
+
+def migrate_bones(context, mt, mmd, pelvis_name, swap_lr, *, target=None, roots=None):
     if mt.library or mt.data.library or mt.data.users != 1:
         raise ValueError("MT 骨架须为本地单用户")
     source = mmd_body_bones(mmd, pelvis_name, swap_lr)
-    target = mt_body_bones(mt)
-    if 1 not in source or 1 not in target or (
-            mmd.matrix_world @ source[1].head_local
-            - mt.matrix_world @ target[1].head_local).length > 1e-4:
-        raise ValueError("请先自动对齐身体骨骼")
+    if target is None:
+        target = mt_body_bones(mt)
+    aligned_pelvis(mt, mmd, target, source)
     body_names = {bone.name: target[slot].name for slot, bone in source.items() if slot in target}
     previous = mt.get(MMD_BONE_SOURCE)
     if previous is not None and previous != mmd:
@@ -357,25 +606,64 @@ def migrate_bones(context, mt, mmd, pelvis_name, swap_lr):
             slot = body_slots.get(bone.name)
             if slot in target:
                 body_names[bone.name] = target[slot].name
-    folds = mmd_bone_folds(mmd, source, mt.get(MMD_FACE_OVERRIDES, ()),
-                           mt.get(MMD_FOLD_OVERRIDES))
-    mapped = {src: dest for src, dest in dict(mt.get(MMD_BONE_MAP, {})).items()
+    meshes = _linked_meshes(context, mmd)
+    selected = [obj for obj in meshes if obj.select_get()] or meshes
+    prepare_head_surfaces(mt, mmd, source, selected)
+    folds = mmd_bone_folds(mmd, source, explicit_head_folds(mt),
+                           mt.get(MMD_FOLD_OVERRIDES), keep_fringe=mt.get(MMD_KEEP_FRINGE, ()))
+    drivers = _body_auxiliary_weights(mmd, source)
+    for name, weights in drivers.items():
+        slot = max(weights, key=lambda row: row[1])[0]
+        if slot in target and name not in folds:
+            body_names[name] = target[slot].name
+    old_map = dict(mt.get(MMD_BONE_MAP, {}))
+    registered = set(dict(mt.get("MT_PhysIdMap", {})).values())
+    stale = sorted(name for name, dest in old_map.items()
+                   if dest in registered and (name in drivers or folds.get(name) in body_names))
+    if stale:
+        raise ValueError("工程已有应归身体或头骨的骨被登记为 CTC：" + "、".join(stale[:12])
+                         + "。请从源 MMD 工程与 body.arc 重建，避免留下旧物理节点。")
+    mapped = {src: dest for src, dest in old_map.items()
               if dest in mt.data.bones and src not in folds}
 
+    root_parents = {}
+    scoped_names = None
+    if roots is not None:
+        roots = set(roots)
+        valid = mmd.data.bones
+        excluded = {name for name in roots if name not in valid or name in body_names or name in folds
+                    or not valid[name].use_deform or is_finger_name(name)}
+        if excluded:
+            raise ValueError("这些链根不属于可动配件：" + "、".join(sorted(excluded)))
+        for name in roots:
+            parents = [b.name for b in valid[name].parent_recursive]
+            if roots.intersection(parents):
+                raise ValueError("所选链根有嵌套，请为每支只保留最上层链根：" + name)
+            anchor = next((owner for candidate in parents if (owner := folds.get(candidate, candidate))
+                           in body_names or owner in mapped), None)
+            if anchor is None:
+                raise ValueError("链根找不到原生身体挂点：" + name)
+            root_parents[name] = anchor
+        scoped_names = {bone.name for bone in valid if bone.name in roots or
+                        any(parent.name in roots for parent in bone.parent_recursive)}
+
     def parent_name(bone):
+        if bone.name in root_parents:
+            return root_parents[bone.name]
         parent = bone.parent
         return folds.get(parent.name, parent.name) if parent else None
-    meshes = _linked_meshes(context, mmd)
-    selected = [obj for obj in meshes if obj.select_get()]
     weighted = set()
-    for obj in selected or meshes:
+    for obj in selected:
         groups = {g.index: g.name for g in obj.vertex_groups}
         weighted.update(groups[g.group] for v in obj.data.vertices for g in v.groups
                         if g.weight > 1e-6)
     wanted = set()
-    for name in weighted:
+    disconnected = {}
+    for name in sorted(weighted):
         bone = mmd.data.bones.get(folds.get(name, name))
         if bone is None or not bone.use_deform or _digit(bone) or is_finger_name(bone.name):
+            continue
+        if scoped_names is not None and bone.name not in scoped_names:
             continue
         path = []
         while bone and bone.name not in body_names and bone.name not in mapped:
@@ -385,6 +673,16 @@ def migrate_bones(context, mt, mmd, pelvis_name, swap_lr):
             bone = mmd.data.bones.get(parent_name(bone) or '')
         if bone is not None and not is_finger_name(bone.name):
             wanted.update(path)
+        elif path:
+            disconnected[name] = path[-1]
+    if disconnected:
+        detail = '、'.join(f'{name}（链顶 {root}）' for name, root in
+                           list(disconnected.items())[:10])
+        extra = f'等 {len(disconnected)} 根' if len(disconnected) > 10 else ''
+        raise ValueError(f'有权重的骨骼没有连接到可识别的身体骨：{detail}{extra}。'
+                         '请把链顶挂到实际带动它的身体骨，或将刚性部件并入对应骨后重试。')
+    if roots is not None and (missing := roots - wanted - mapped.keys()):
+        raise ValueError("这些链没有可导出的有效权重：" + "、".join(sorted(missing)))
     basis = mt.matrix_world.inverted() @ mmd.matrix_world
     records = [(bone.name, parent_name(bone), basis @ bone.head_local,
                 basis @ bone.tail_local, basis.to_3x3() @ bone.matrix_local.col[2].xyz)
@@ -410,4 +708,4 @@ def migrate_bones(context, mt, mmd, pelvis_name, swap_lr):
     mt[MMD_BONE_MAP] = mapped
     mt[MMD_BONE_SOURCE] = mmd
     context.view_layer.update()
-    return len(records), len(weighted & folds.keys())
+    return len(records), len(weighted & (folds.keys() | drivers.keys()))

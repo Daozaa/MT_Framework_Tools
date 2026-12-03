@@ -721,6 +721,7 @@ def build_ctc_from_bones(mod_bytes, arm_obj, offset, preset_key=DEFAULT_PRESET_K
         slot = mod_bytes[t['lut'] + bid] if bid < 256 else 0xFF
         return ('b_%d' % (slot + 1)) if slot != 0xFF else ('b_%d' % bid)
     old = {}
+    planar_pairs = {}
     connectors = set()
     follow_rotation = set()
     old_groups = []
@@ -745,6 +746,10 @@ def build_ctc_from_bones(mod_bytes, arm_obj, offset, preset_key=DEFAULT_PRESET_K
             for _g in range(_ng):
                 _o = 0x3C + 80 * _g
                 _cnt = struct.unpack_from('<I', ctc_bytes, _o)[0]
+                if _cnt == 2:
+                    _head = _off + _idx * 96
+                    if ctc_bytes[_head + 4] == 2:
+                        planar_pairs[tuple(_ids[_idx:_idx + 2])] = ctc_bytes[_head+16:_head+80]
                 _gids = set(_ids[_idx:_idx + _cnt])
                 _idx += _cnt
                 _gp = (struct.unpack_from('<3f', ctc_bytes, _o + 32)[1],
@@ -760,6 +765,7 @@ def build_ctc_from_bones(mod_bytes, arm_obj, offset, preset_key=DEFAULT_PRESET_K
             old_groups = []
             connectors.clear()
             follow_rotation.clear()
+            planar_pairs.clear()
     phys = [b for b in t['bones'] if b['id'] >= PHYS_MIN]
     if not phys:
         raise ValueError('模板里没有物理骨（id >= 20）')
@@ -871,6 +877,9 @@ def build_ctc_from_bones(mod_bytes, arm_obj, offset, preset_key=DEFAULT_PRESET_K
             if marked_connector:
                 _vals = (0.0, *(_vals[1:] if _vals is not None else gp[9:11]))
             node = _node_bytes(bid, i == 0, d, _gp, identity=ident, axis=_ax, values=_vals)
+            plane = planar_pairs.get(tuple(path)) if i == 0 else None
+            if plane is not None:
+                node = node[:4] + b'\x02' + node[5:16] + plane + node[80:]
             if bid in connectors or marked_connector:
                 node = node[:8] + b'\0' * 4 + node[12:]
             if i == 0 and (bid in follow_rotation or (marked_connector and parent[bid] is not None)):

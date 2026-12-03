@@ -1,5 +1,6 @@
 import fnmatch
 import re
+import unicodedata
 
 import bpy
 from mathutils import Vector, Matrix
@@ -15,27 +16,34 @@ FINGER_EN = ("Thumb", "IndexFinger", "MiddleFinger", "RingFinger", "LittleFinger
              "Index", "Middle", "Ring", "Little", "Pinky")
 
 def is_finger_name(name):
+    if not name or is_toe_name(name):
+        return False
+    base = unicodedata.normalize('NFKC', name).casefold().strip()
+    base = re.sub(r'^(?:左|右|(?:left|right)[._ -]*|j_bip_[lr]_|bip(?:01)?[._ -]+[lr][._ -]+)', '', base)
+    jp = FINGER_JP + ('人差し指', '食指', '拇指', '無名指')
+    en = tuple(p.casefold() for p in FINGER_EN) + ('finger', 'pinkie')
+    return base.startswith(jp) or any(
+        re.match(re.escape(p) + r'(?:$|[0-9._ -])', base) for p in en
+    ) or bool(re.match(r'指[0-9]', base))
+
+def is_toe_name(name):
     if not name:
         return False
-    for p in FINGER_JP:
-        if p in name:
-            return True
-    low = name.lower()
-    for p in FINGER_EN:
-        if p.lower() in low:
-            return True
-
-    if "finger" in low:
-        return True
-    return False
+    low = name.casefold()
+    return any(word in low for word in ("つま先", "爪先", "足先", "足指", "足の指",
+                                       "腳趾", "脚趾", "腳指", "脚指", "足趾", "toe")) or (
+        any(part in low for part in ("足", "foot", "脚", "腳")) and
+        any(part in low for part in ("親指", "拇指", "人指", "中指", "薬指", "小指",
+                                    "thumb", "finger", "pinky"))
+    )
 
 def finger_side(name):
     if not name:
         return None
     low = name.lower()
-    if name.endswith(".L") or low.endswith("_l") or "left" in low or low.endswith(".l"):
+    if name.startswith("左") or low.startswith("j_bip_l_") or low.endswith(("_l", ".l")) or "left" in low:
         return 'L'
-    if name.endswith(".R") or low.endswith("_r") or "right" in low or low.endswith(".r"):
+    if name.startswith("右") or low.startswith("j_bip_r_") or low.endswith(("_r", ".r")) or "right" in low:
         return 'R'
     return None
 
@@ -123,6 +131,11 @@ def mmd_name_to_mhgu_bone(name, overrides=None, swap_lr=False):
     name = _n
     if overrides and name in overrides:
         return overrides[name]
+
+    if is_toe_name(name):
+        side = finger_side(name)
+        if side:
+            return "b_7" if side == 'L' else "b_4"
 
     if is_finger_name(name):
         side = finger_side(name)
@@ -929,6 +942,68 @@ class MT_OT_MMDBindBody(Operator):
                     (len(meshes), '，%d 个无身体权重顶点已绑到 b_1' % fallback if fallback else ''))
         return {'FINISHED'}
 
+class MT_OT_MMDFitPalico(Operator):
+    bl_idname = 'mt_framework.mmd_fit_palico'
+    bl_label = '对齐并绑定随从猫'
+    bl_description = '使用原生猫骨 ID 对齐并绑定选中的 MMD 网格'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    align: BoolProperty(default=True, options={'HIDDEN'})
+    bind: BoolProperty(default=True, options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and any(o.type == 'MESH' for o in context.selected_objects)
+
+    def execute(self, context):
+        from .MTframework_MMD_body import body_armatures
+        from .MTframework_MMD_palico import align_palico, bind_palico
+
+        props = context.scene.MT_Framework_MMD_Props
+        meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
+        try:
+            mt, mmd = body_armatures(context)
+            if self.align:
+                scale, root = align_palico(context, mt, mmd, meshes, props.pelvis_bone, props.swap_lr)
+                self.report({'INFO'}, f'随从猫缩放 {scale:.5f}，根骨 Z={root.z:.5f}')
+            if self.bind:
+                bind_palico(context, mt, mmd, meshes, props.pelvis_bone, props.swap_lr)
+                self.report({'INFO'}, f'已绑定 {len(meshes)} 个网格到随从猫骨架')
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+class MT_OT_MMDPalicoPhysics(Operator):
+    bl_idname = 'mt_framework.mmd_migrate_palico_physics'
+    bl_label = '迁移随从猫物理链'
+    bl_description = '对齐猫骨架后，只迁移指定链根及其加权子骨'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    roots: StringProperty(name='链根（逗号分隔）')
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and any(o.type == 'MESH' for o in context.selected_objects)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        from .MTframework_MMD_body import body_armatures
+        from .MTframework_MMD_palico import migrate_palico_physics
+
+        props = context.scene.MT_Framework_MMD_Props
+        patterns = [part.strip() for part in re.split(r'[,，\n]+', self.roots) if part.strip()]
+        try:
+            mt, mmd = body_armatures(context)
+            count, _ = migrate_palico_physics(context, mt, mmd, patterns, props.pelvis_bone, props.swap_lr)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'已迁移 {count} 根猫物理候选骨，可登记 CTC 后绑定')
+        return {'FINISHED'}
+
 class MT_OT_MMDApplyTPose(Operator):
     bl_idname = 'mt_framework.mmd_apply_t_pose'
     bl_label = '应用 MMD T 姿势'
@@ -979,7 +1054,7 @@ class MT_OT_MMDGrip(Operator):
 class MT_OT_MMDMigrateBones(Operator):
     bl_idname = 'mt_framework.mmd_migrate_bones'
     bl_label = '自动整理并迁移物理骨'
-    bl_description = '面部骨归头骨，明确的辅助骨归有效父骨，其他加权子骨迁移到 MT'
+    bl_description = '面部和可识别前发归头骨，辅助骨归有效身体骨，其余加权子骨迁移到 MT'
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -996,7 +1071,7 @@ class MT_OT_MMDMigrateBones(Operator):
         except (ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, f'已迁移 {count} 根物理候选骨，{folded} 根带权重辅助或面部骨归入有效父骨')
+        self.report({'INFO'}, f'已迁移 {count} 根物理候选骨，{folded} 根带权重骨归入头骨或有效父骨')
         return {'FINISHED'}
 
 class MT_PT_MMDPanel(Panel):
@@ -1028,6 +1103,13 @@ class MT_PT_MMDPanel(Panel):
         fit.operator('mt_framework.mmd_restore_root', icon='FILE_REFRESH')
         fit.operator('mt_framework.mmd_migrate_bones', icon='BONE_DATA')
         fit.operator('mt_framework.mmd_bind_body', icon='MOD_ARMATURE')
+
+        cat = layout.box()
+        cat.operator('mt_framework.mmd_fit_palico', icon='MOD_ARMATURE')
+        row = cat.row(align=True)
+        row.operator('mt_framework.mmd_fit_palico', text='仅对齐猫骨架').bind = False
+        row.operator('mt_framework.mmd_migrate_palico_physics', text='迁移物理链')
+        row.operator('mt_framework.mmd_fit_palico', text='仅绑定猫权重').align = False
 
         box = layout.box()
         row = box.row()
@@ -1080,6 +1162,8 @@ classes = [
     MT_OT_MMDGrip,
     MT_OT_MMDMigrateBones,
     MT_OT_MMDBindBody,
+    MT_OT_MMDFitPalico,
+    MT_OT_MMDPalicoPhysics,
     MT_PT_MMDPanel,
 ]
 

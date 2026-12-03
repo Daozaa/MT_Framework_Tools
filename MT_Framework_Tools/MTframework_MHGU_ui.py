@@ -250,6 +250,7 @@ class MT_OT_ImportMod(Operator):
     filepath: StringProperty(subtype='FILE_PATH')
 
     filter_glob: StringProperty(default="*.mod;*.new;*.arc", options={'HIDDEN'})
+    preview_textures: BoolProperty(name='读取 ARC 贴图预览', default=True)
 
     def execute(self, context):
         if not self.filepath:
@@ -281,6 +282,7 @@ class MT_OT_ExportMod(Operator):
     filepath: StringProperty(subtype='FILE_PATH', options={'SKIP_SAVE'})
     filter_glob: StringProperty(default="*.mod;*.arc", options={'HIDDEN'})
     with_atlas: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+    embed_atlas: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     def execute(self, context):
         if not self.filepath:
@@ -289,7 +291,18 @@ class MT_OT_ExportMod(Operator):
         from .MTframework_MHGU_phys import _export
         if self.with_atlas:
             return self._export_with_atlas(context, _export)
-        out = _export(self, context, self.filepath)
+        image = None
+        path = self.filepath
+        if self.embed_atlas:
+            from .MTframework_MHGU_atlas import atlas_for_export
+            meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
+            try:
+                image = atlas_for_export(context.scene, meshes)
+            except ValueError as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            path = bpy.path.ensure_ext(bpy.path.abspath(path), '.arc')
+        out = _export(self, context, path, expect_atlas_uv=self.embed_atlas, atlas_image=image)
         if not out:
             return {'CANCELLED'}
         return {'FINISHED'}
@@ -332,6 +345,8 @@ class MT_OT_ExportMod(Operator):
         return {'FINISHED'}
 
     def invoke(self, context, event):
+        if self.embed_atlas:
+            self.filter_glob = '*.arc'
         if not self.filepath:
             arc = (context.scene.get('MT_ArcPath', '')
                    or context.scene.get('MT_ArcPathLast', '') or '')
@@ -340,6 +355,8 @@ class MT_OT_ExportMod(Operator):
                 stem = os.path.splitext(arc)[0] if arc else 'body'
                 self.filepath = stem + '_mod.arc'
                 self.filter_glob = '*.arc'
+            elif self.embed_atlas:
+                self.filepath = (os.path.splitext(arc)[0] if arc else 'body') + '_atlas.arc'
             elif arc and os.path.exists(arc):
                 self.filepath = arc
             elif last:
@@ -801,6 +818,8 @@ class MT_PT_MainPanel(Panel):
                         col.operator('mt_framework.make_atlas', icon='UV')
                         image = getattr(scn, 'MT_TexImage', None)
                         if image is not None and image.get('mt_atlas'):
+                            col.operator('mt_framework.export_mod', text='导出 ARC（内含图集）',
+                                         icon='EXPORT').embed_atlas = True
                             col.operator('mt_framework.export_mod', text='导出 ARC + 独立图集 TEX',
                                          icon='EXPORT').with_atlas = True
                             col.operator('mt_framework.export_tex', text='导出图集 TEX',
@@ -841,6 +860,10 @@ class MT_PT_MainPanel(Panel):
                         pb = layout.box()
                         sub(pb, "CTC 物理参数", 'PHYSICS')
                         cc = pb.column(align=True)
+                        row = cc.row(align=True)
+                        row.operator('mt_framework.phys_calculate', text='计算并套用全部', icon='PHYSICS')
+                        row.operator('mt_framework.phys_calculate', text='选中链').selected_only = True
+                        cc.operator('mt_framework.phys_fringe_planar', icon='CONSTRAINT_BONE')
                         cc.operator("mt_framework.phys_params_read",
                                     text="读取当前参数", icon='FILE_REFRESH')
                         row = cc.row(align=True)
@@ -855,7 +878,7 @@ class MT_PT_MainPanel(Panel):
                                         text="套用预设（选中骨）", icon='BONE_DATA')
                         if hasattr(scn, 'MT_PhysAutoInit'):
                             cc.prop(scn, "MT_PhysAutoInit",
-                                    text="新链自动初值（按部位/链长）")
+                                    text="新链自动计算（零重力）")
                         if hasattr(ops, 'phys_lock_selected'):
                             cc.operator("mt_framework.phys_lock_selected",
                                         text="锁死选中节点（只改角度，不动组）", icon='LOCKED')

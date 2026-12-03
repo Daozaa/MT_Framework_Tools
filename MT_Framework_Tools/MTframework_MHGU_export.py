@@ -474,7 +474,7 @@ def _mesh_parts(mesh, loop_vertices, vertices, stride, count):
         yield buffer, len(remap), faces
 
 def export_mod_file(filepath, game_fix="mhgu", template_path=None, *, expect_atlas_uv=False,
-                    report=None):
+                    report=None, preserve_template_bones=False):
     if filepath and not filepath.endswith(".new"):
         filepath = filepath + ".new"
 
@@ -994,7 +994,8 @@ def export_mod_file(filepath, game_fix="mhgu", template_path=None, *, expect_atl
     _arm = None
     try:
         from . import MTframework_MHGU_bones as _BONES
-        _arms = [o for o in bpy.context.scene.objects if o.type == 'ARMATURE']
+        _arms = [o for o in bpy.context.scene.objects if o.type == 'ARMATURE'
+                 and not preserve_template_bones]
 
         _arm, _why = _BONES.find_armature(_arms, hdr.boneCount, None)
         if _arm is None:

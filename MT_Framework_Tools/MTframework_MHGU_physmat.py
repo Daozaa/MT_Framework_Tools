@@ -84,7 +84,6 @@ def _axis_of(rows, fallback):
     return v.normalized()
 
 def fix_matrix_modes(ctc):
-    P = MAT_P
     Q = MAT_Q
     I = MAT_I
     if not ctc or ctc[:4] != b'CTC\x00' or len(ctc) < 0x3C:
@@ -96,6 +95,9 @@ def fix_matrix_modes(ctc):
     fixed = 0
     for k in range(n_c):
         o = off + k * 96
+
+        if b[o + 4] == 2:
+            continue
         m = struct.unpack_from('<16f', b, o + 16)
 
         if max(abs(m[i] - I[i]) for i in range(16)) < 1e-4:
@@ -158,6 +160,8 @@ def rebuild_matrices(arm, ctc, rot_axis=(1.0, 0.0, 0.0), *, names=None, nodes=No
         o = off + k * 96
         jid = b[o]
         if nodes is not None and jid not in nodes:
+            continue
+        if b[o + 4] == 2:
             continue
 
         if (b[o + 2] & 1 and b[o + 3] == 1

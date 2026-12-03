@@ -76,7 +76,7 @@ def _texture(material):
     node = textures.pop()
     img = node.image
     if img is None or not all(img.size):
-        path = img.filepath if img else ''
+        path = bpy.path.abspath(img.filepath, library=img.library) if img and img.filepath else ''
         raise ValueError(f'「{material.name}」的基础贴图无法读取：{path or "未指定文件"}')
     if (img.source not in {'FILE', 'GENERATED'} or img.alpha_mode not in {'STRAIGHT', 'NONE'}
             or img.colorspace_settings.name != 'sRGB'):
@@ -91,7 +91,12 @@ def _texture(material):
     if vector.node.type == 'UVMAP' and not vector.node.from_instancer:
         return node, vector.node.uv_map
     if vector.node.type == 'GROUP' and vector.node.name == 'mmd_tex_uv' and vector.name == 'Base UV':
-        return node, ''
+        group = vector.node.node_tree
+        output = next((n for n in group.nodes if n.type == 'GROUP_OUTPUT' and n.is_active_output),
+                      None) if group else None
+        source = _source(output.inputs.get('Base UV')) if output else None
+        if source and source.node.type == 'TEX_COORD' and source.name == 'UV':
+            return node, ''
     raise ValueError(f'「{material.name}」使用了自定义图片坐标，无法直接重排 UV')
 
 def _measure(objects):
@@ -183,12 +188,16 @@ def _pack(bounds, limit):
                 return side, placed, scale
     raise ValueError('图集放不下，请增大上限或减少选中材质')
 
-def _compose(side, placed):
+def _compose(side, placed, materials_by_image):
     atlas = np.zeros((side, side, 4), dtype=np.uint8)
 
     for key, (x, y, w, h, (tw, th), start) in placed.items():
         img, extension, opacity = key
-        rgba = image_to_rgba(img)
+        try:
+            rgba = image_to_rgba(img)
+        except (ValueError, RuntimeError) as exc:
+            names = '、'.join(sorted(materials_by_image[img]))
+            raise ValueError(f'基础色材质「{names}」：{exc}') from exc
         if img.alpha_mode == 'NONE':
             rgba[:, :, 3] = 255
         if opacity != 1.0:
@@ -216,7 +225,11 @@ def make_atlas(objects, limit):
         raise ValueError('请先把选中的链接对象转为本地对象')
     plans, bounds = _measure(objects)
     side, placed, scale = _pack(bounds, limit)
-    pixels = _compose(side, placed)
+    materials_by_image = {}
+    for _, patches in plans:
+        for _, material, _, key, _, _ in patches:
+            materials_by_image.setdefault(key[0], set()).add(material.name)
+    pixels = _compose(side, placed, materials_by_image)
     image = rgba_to_image(pixels, 'MHGU_Atlas.png', 'sRGB')
     materials = {}
     staged = []
@@ -279,7 +292,7 @@ class MT_OT_MakeAtlas(Operator):
     bl_description = '把选中网格的 MMD 基础贴图合成图集并重排导出 UV，保留对象和原 UV 层'
     bl_options = {'REGISTER', 'UNDO'}
 
-    size: EnumProperty(name='图集上限', items=[(str(n), str(n), '') for n in (1024, 2048)],
+    size: EnumProperty(name='图集上限', items=[(str(n), str(n), '') for n in (1024, 2048, 4096)],
                        default='2048')
 
     @classmethod
@@ -296,7 +309,7 @@ class MT_OT_MakeAtlas(Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         context.scene.MT_TexImage = img
-        note = f'已合并 {count} 张贴图，图集 {img.size[0]} × {img.size[1]}'
+        note = f'已合并 {count} 张不同的基础色图片，图集 {img.size[0]} × {img.size[1]}'
         if scale < 1:
             note += f'，源图缩至约 {scale:.0%}'
         self.report({'INFO'}, note)

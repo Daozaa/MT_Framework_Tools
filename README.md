@@ -3,14 +3,14 @@
 《怪物猎人 XX / GU》的 Blender 侧建模插件：把游戏里的 `arc / mod / mrl / tex / ctc / xfs / ccl`
 读进 Blender、改完再写回，也支持把 MMD / 自制模型做成可用的装备、武器、随从猫外观。
 
-当前版本 **1.4.17**，已在 Windows 上用 Blender 3.0.1 验证。
+当前版本 **1.4.28**，已在 Windows 上用 Blender 3.0.1 验证。
 
 > 本仓库只提供 `clean` 分支：**去注释 / 去 docstring** 的发布版。
 > 源码由 `tools/strip_comments.py` 生成，可直接安装；功能与开发版一致。
 
 ## 安装
 
-1. 从 [Releases](https://github.com/Daozaa/MT_Framework_Tools/releases/latest) 下载 `MT_Framework_Tools_1.4.17_clean.zip`。
+1. 从 [Releases](https://github.com/Daozaa/MT_Framework_Tools/releases/latest) 下载 `MT_Framework_Tools_1.4.28_clean.zip`。
 2. Blender → 编辑 → 偏好设置 → 插件 → 安装… → 选 zip
 3. 勾选 **MT Framework Tools**。在 3D 视图按 `N` 打开「MTFramework」侧栏。
 4. 装完请重启 Blender（插件改动需要重启才生效）

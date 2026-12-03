@@ -206,6 +206,10 @@ def align_body(context, mt, mmd, pelvis_name='', swap_lr=False):
             if (parent and child and child.parent == parent
                     and parent.name in desired and child.name in desired):
                 links[parent.name] = child.name
+    apply_body_alignment(context, mt, mmd, meshes, transform, desired, links)
+    return scale, len(desired) + 1, source[1].name, root.z
+
+def apply_body_alignment(context, mt, mmd, meshes, transform, desired, links):
     for obj in meshes:
         if obj.library:
             raise ValueError('MMD 网格必须为本地对象')
@@ -230,12 +234,11 @@ def align_body(context, mt, mmd, pelvis_name='', swap_lr=False):
             obj.select_set(True)
         context.view_layer.objects.active = old_active
         mt.hide_set(was_hidden)
-    mmd.matrix_world = transform @ original
+    mmd.matrix_world = transform @ mmd.matrix_world
     context.view_layer.update()
     for obj, matrix in detached:
         obj.matrix_world = matrix
     context.view_layer.update()
-    return scale, len(desired) + 1, source[1].name, root.z
 
 def restore_root_tail(context, mt, path):
     from .MTframework_MHGU import convert_bone_position, infer_bone_tails
@@ -283,20 +286,35 @@ def restore_root_tail(context, mt, path):
 
     _edit_arm(context, mt, fit)
 
+def aligned_pelvis(mt, mmd, target, source):
+    if 1 not in source or 1 not in target:
+        raise ValueError('找不到 MT 的 b_1 或 MMD 盆骨，请指定 MMD 盆骨并对齐')
+    root = mt.matrix_world @ target[1].head_local
+    pelvis = mmd.matrix_world @ source[1].head_local
+    distance = (root - pelvis).length
+    if distance > 1e-4:
+        coords = lambda p: '(' + ', '.join(f'{v:.6f}' for v in p) + ')'
+        raise ValueError(f'请重新对齐身体骨骼：MT b_1 {coords(root)}，'
+                         f'MMD {source[1].name} {coords(pelvis)}，误差 {distance:.6f} > 0.0001')
+    return root, pelvis
+
 def bind_body(context, mt, mmd, meshes, pelvis_name='', swap_lr=False):
-    from .MTframework_MMD_rig import mmd_weight_targets
+    from .MTframework_MMD_rig import MMD_HEAD_SURFACES, mmd_skin_targets, prepare_head_surfaces
 
     source = mmd_body_bones(mmd, pelvis_name, swap_lr)
     target = mt_body_bones(mt)
-    if 1 not in source or len(target) < 16:
+    if len(target) < 16:
         raise ValueError('请先对齐 MT 和 MMD 的身体骨架')
-    if ((mt.matrix_world @ target[1].head_local) -
-            (mmd.matrix_world @ source[1].head_local)).length > 0.0001:
-        raise ValueError('盆骨与 MT 的 b_1 尚未对齐')
+    aligned_pelvis(mt, mmd, target, source)
+    if MMD_HEAD_SURFACES not in mt:
+        prepare_head_surfaces(mt, mmd, source, meshes)
+    remap = mmd_skin_targets(mt, mmd, source, target, swap_lr)
+    return transfer_mesh_weights(context, mt, mmd, meshes, remap, target[1].name)
+
+def transfer_mesh_weights(context, mt, mmd, meshes, remap, fallback_bone):
     linked = _linked_meshes(context, mmd)
     if not meshes or any(o not in linked or o.data.users != 1 or o.library for o in meshes):
         raise ValueError('请选择绑定在这副 MMD 骨架上的本地单用户网格')
-    remap = mmd_weight_targets(mt, mmd, source, target, swap_lr)
     source_bones = set(mmd.data.bones.keys())
     unknown = {}
     for obj in meshes:
@@ -312,21 +330,26 @@ def bind_body(context, mt, mmd, meshes, pelvis_name='', swap_lr=False):
         raise ValueError('这些带权重的 MMD 骨没有对应目标，请先迁移或指定身体映射：' + detail)
     fallback = 0
     from .MTframework_MHGU import CENTER_OFFSET_OBJ_KEY
+    assignments = []
     for obj in meshes:
-        by_index = {g.index: remap.get(g.name) for g in obj.vertex_groups}
+        by_index = {g.index: remap.get(g.name, ()) for g in obj.vertex_groups}
         groups = []
         for v in obj.data.vertices:
             sums = {}
             for g in v.groups:
-                name = by_index[g.group]
-                if name is not None and g.weight > 0:
-                    sums[name] = sums.get(name, 0) + g.weight
+                if g.weight > 0:
+                    for name, share in by_index[g.group]:
+                        sums[name] = sums.get(name, 0) + g.weight * share
             influences = list(sums.items())
             if not influences:
+                if fallback_bone is None:
+                    raise ValueError(f'{obj.name} 顶点 {v.index} 没有可用的蒙皮权重')
                 fallback += 1
-                influences = [(target[1].name, 1.0)]
+                influences = [(fallback_bone, 1.0)]
             total = sum(w for _, w in influences)
             groups.append([(name, w / total) for name, w in influences])
+        assignments.append((obj, groups))
+    for obj, groups in assignments:
         obj.vertex_groups.clear()
         new_groups = {name: obj.vertex_groups.new(name=name)
                       for name in sorted({name for weights in groups for name, _ in weights})}

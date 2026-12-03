@@ -5,6 +5,7 @@ import shutil
 import struct
 import time
 import zlib
+from tempfile import NamedTemporaryFile
 
 ARC_MAGIC = b'ARC\x00'
 MOD_MAGIC = b'MOD\x00'
@@ -106,6 +107,11 @@ def _check_ctc(body, label='CTC'):
     if need > len(body):
         out.append('%s 组/节点越界：%d 组 + %d 节点 需要 %d，文件 %d'
                    % (label, groups, nodes, need, len(body)))
+    else:
+        sizes = [_u32(body, 0x3C + 80 * i) for i in range(groups)]
+        if any(size == 0 for size in sizes) or sum(sizes) != nodes:
+            out.append('%s 分组节点数不一致：%d 组共计 %d 节点，头部为 %d'
+                       % (label, groups, sum(sizes), nodes))
     return out
 
 MOD_VER = 0xD4
@@ -558,15 +564,17 @@ def _caps_equal(expected, actual, tol=1e-3):
     return out
 
 def check_arc_bytes(data, caps=None, want_ccl=None, strict_mod=True):
+    return read_checked_arc(data, caps, want_ccl, strict_mod)[1]
+
+def read_checked_arc(data, caps=None, want_ccl=None, strict_mod=True):
     entries, problems = _parse_arc(data)
     if not entries and problems:
-        return problems
+        return entries, problems
     out = list(problems)
 
     mods = [e for e in entries if e['body'][:4] == MOD_MAGIC]
     ctcs = [e for e in entries if e['body'][:4] == CTC_MAGIC]
     ccls = [e for e in entries if e['body'][:4] == CCL_MAGIC]
-    xfss = [e for e in entries if e['body'][:4] == XFS_MAGIC]
     if len(mods) != 1:
         out.append('MOD 条目数 = %d（应为 1）' % len(mods))
     if len(ctcs) > 1:
@@ -593,12 +601,15 @@ def check_arc_bytes(data, caps=None, want_ccl=None, strict_mod=True):
         if got is not None and caps:
             out.extend(_caps_equal(caps, got))
 
-    return out
+    return entries, out
 
 def arc_warnings(data):
     entries, problems = _parse_arc(data)
     if not entries:
         return list(problems)
+    return _entry_warnings(entries)
+
+def _entry_warnings(entries):
     out = []
     ctcs = [e for e in entries if e['body'][:4] == CTC_MAGIC]
     ccls = [e for e in entries if e['body'][:4] == CCL_MAGIC]
@@ -648,18 +659,21 @@ def capsule_warnings(caps):
 
 def write_arc_verified(dst, data, caps=None, want_ccl=None, backup=True,
                        strict_mod=True):
-    issues = check_arc_bytes(data, caps=caps, want_ccl=want_ccl, strict_mod=strict_mod)
+    entries, issues = read_checked_arc(data, caps=caps, want_ccl=want_ccl, strict_mod=strict_mod)
     if issues:
         raise ValueError('写入前校验不通过：\n  - ' + '\n  - '.join(issues[:10]))
-    for w in arc_warnings(data):
+    for w in _entry_warnings(entries):
         print('[MT] 警告：%s' % w)
+    del entries
 
     d = os.path.dirname(os.path.abspath(dst)) or '.'
     if not os.path.isdir(d):
         raise ValueError('目标目录不存在：%s' % d)
-    tmp = os.path.join(d, '.%s.tmp_%s' % (os.path.basename(dst), _ts()))
+    tmp = None
     try:
-        with open(tmp, 'wb') as f:
+        with NamedTemporaryFile(mode='wb', prefix='.%s.tmp_' % os.path.basename(dst),
+                                dir=d, delete=False) as f:
+            tmp = f.name
             f.write(data)
             f.flush()
             try:
@@ -670,10 +684,8 @@ def write_arc_verified(dst, data, caps=None, want_ccl=None, backup=True,
             back = f.read()
         if len(back) != len(data):
             raise ValueError('落盘后长度不一致：写 %d，读回 %d' % (len(data), len(back)))
-        issues2 = check_arc_bytes(back, caps=caps, want_ccl=want_ccl,
-                                 strict_mod=strict_mod)
-        if issues2:
-            raise ValueError('落盘后校验不通过：\n  - ' + '\n  - '.join(issues2[:10]))
+        if back != data:
+            raise ValueError('落盘内容与已校验的 ARC 字节不一致')
         backup_path = None
         if backup and os.path.exists(dst):
             backup_path = _uniq(dst + '.bak_' + _ts())
@@ -682,7 +694,7 @@ def write_arc_verified(dst, data, caps=None, want_ccl=None, backup=True,
         return dst, backup_path
     except Exception as e:
         try:
-            if os.path.exists(tmp):
+            if tmp and os.path.exists(tmp):
                 failed = _uniq(dst + '.failed_' + _ts())
                 os.replace(tmp, failed)
                 e = ValueError('%s\n（写坏了，已留在 %s；原文件未改动）'
@@ -692,7 +704,7 @@ def write_arc_verified(dst, data, caps=None, want_ccl=None, backup=True,
         raise e
     finally:
         try:
-            if os.path.exists(tmp):
+            if tmp and os.path.exists(tmp):
                 os.remove(tmp)
         except Exception:
             pass

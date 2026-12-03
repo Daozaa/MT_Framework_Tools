@@ -123,6 +123,7 @@ def gob_pattern(bytes_per_block):
     return p
 
 def _gob_local_index(pattern, iny, inx):
+    iny, inx = np.broadcast_arrays(iny, inx)
     local = np.zeros_like(iny)
     ri = ci = 0
     for pos, ch in enumerate(pattern):
@@ -160,14 +161,16 @@ def _gob_index_table(padded_bx, padded_by, bpb, k):
     if (1 << k) > gy_n or gy_n % (1 << k):
         raise ValueError("swizzle k=%d 与 GOB 行数 %d 不匹配" % (k, gy_n))
 
-    bx = np.arange(padded_bx, dtype=np.int64)[None, :].repeat(padded_by, 0)
-    by = np.arange(padded_by, dtype=np.int64)[:, None].repeat(padded_bx, 1)
+    bx = np.arange(padded_bx, dtype=np.int32)[None, :]
+    by = np.arange(padded_by, dtype=np.int32)[:, None]
     gx = bx // gw
     gy = by // gh
     inx = bx % gw
     iny = by % gh
     gob_seq = (gy >> k) * (gx_n << k) + gx * (1 << k) + (gy & ((1 << k) - 1))
-    idx = gob_seq * (gw * gh) + _gob_local_index(pattern, iny, inx)
+    gob_order = _gob_local_index(pattern, np.arange(gh, dtype=np.int32)[:, None],
+                                 np.arange(gw, dtype=np.int32)[None, :])
+    idx = gob_seq * (gw * gh) + gob_order[iny, inx]
     n = padded_bx * padded_by
     if idx.max() >= n or idx.min() < 0:
         raise ValueError("GOB 索引越界")
@@ -394,13 +397,8 @@ def _encode_bc1_blocks(px):
         out[:, 4 + i] = (bits >> (8 * i)) & 0xFF
     return out
 
-def _encode_bc4_blocks(vals):
+def _encode_bc4_variable(vals, a0, a1):
     n = vals.shape[0]
-    a0 = vals.max(axis=1).astype(np.int32)
-    a1 = vals.min(axis=1).astype(np.int32)
-    eq = a0 == a1
-    a1 = np.where(eq, np.maximum(a0 - 1, 0), a1)
-    a0 = np.where(eq & (a0 == 0), 1, a0)
 
     pal = np.zeros((n, 8), dtype=np.int32)
     pal[:, 0] = a0
@@ -422,27 +420,53 @@ def _encode_bc4_blocks(vals):
         out[:, 2 + i] = (bits >> (8 * i)) & 0xFF
     return out
 
+def _encode_bc4_blocks(vals):
+    hi = vals.max(axis=1).astype(np.int32)
+    lo = vals.min(axis=1).astype(np.int32)
+    solid = hi == lo
+    out = np.zeros((len(vals), 8), dtype=np.uint8)
+    out[solid, 0] = np.maximum(hi[solid], 1)
+    out[solid, 1] = np.maximum(hi[solid] - 1, 0)
+
+    out[solid & (hi == 0), 2:] = (73, 146, 36, 73, 146, 36)
+    if not solid.all():
+        varied = ~solid
+        out[varied] = _encode_bc4_variable(vals[varied], hi[varied], lo[varied])
+    return out
+
+def _encode_bc1_batch(colours):
+    solid = (colours == colours[:, :1]).all(axis=(1, 2))
+    if not solid.any():
+        return _encode_bc1_blocks(colours)
+    out = np.empty((len(colours), 8), dtype=np.uint8)
+    r, g, b = colours[solid, 0].astype(np.uint32).T
+    distinct, inverse = np.unique(r | (g << 8) | (b << 16), return_inverse=True)
+    rgb = np.stack((distinct, distinct >> 8, distinct >> 16), axis=1).astype(np.uint8)
+    out[solid] = _encode_bc1_blocks(np.broadcast_to(rgb[:, None], (len(rgb), 16, 3)))[inverse]
+    if not solid.all():
+        out[~solid] = _encode_bc1_blocks(colours[~solid])
+    return out
+
 def encode_blocks(rgba, fmt_id):
     name, bw, bh, bpb = FORMATS[fmt_id]
-    blk, by, bx = _blockify(rgba, bw, bh)
-    flat = blk.reshape(by, bx, 16, 4)
-
-    if name == "DXT1":
-        out = _encode_bc1_blocks(flat[:, :, :, :3].reshape(-1, 16, 3))
-    elif name == "DXT5":
-        alpha = _encode_bc4_blocks(
-            flat[:, :, :, 3].reshape(-1, 16).astype(np.uint8))
-        colour = _encode_bc1_blocks(
-            flat[:, :, :, :3].reshape(-1, 16, 3).astype(np.uint8))
-        out = np.concatenate([alpha, colour], axis=1)
-    elif name == "ATI1":
-        out = _encode_bc4_blocks(flat[:, :, :, 0].reshape(-1, 16).astype(np.uint8))
-    elif name == "ATI2":
-        r = _encode_bc4_blocks(flat[:, :, :, 0].reshape(-1, 16).astype(np.uint8))
-        g = _encode_bc4_blocks(flat[:, :, :, 1].reshape(-1, 16).astype(np.uint8))
-        out = np.concatenate([r, g], axis=1)
-    else:
+    if name not in ("DXT1", "DXT5", "ATI1", "ATI2"):
         raise ValueError("不支持写入的格式 0x%02X" % fmt_id)
+    blk, by, bx = _blockify(rgba, bw, bh)
+    flat = blk.reshape(-1, 16, 4)
+    out = np.empty((len(flat), bpb), dtype=np.uint8)
+
+    batch = 32768
+    for start in range(0, len(flat), batch):
+        part = flat[start:start + batch]
+        target = out[start:start + batch]
+        if name in ("DXT1", "DXT5"):
+            target[:, -8:] = _encode_bc1_batch(part[:, :, :3])
+            if name == "DXT5":
+                target[:, :8] = _encode_bc4_blocks(part[:, :, 3])
+        else:
+            target[:, :8] = _encode_bc4_blocks(part[:, :, 0])
+            if name == "ATI2":
+                target[:, 8:] = _encode_bc4_blocks(part[:, :, 1])
     return out.reshape(by, bx, bpb)
 
 def resize_rgba(rgba, w, h):
@@ -467,20 +491,13 @@ def resize_rgba(rgba, w, h):
 
 def _downsample(rgba):
     h, w = rgba.shape[:2]
-    if h <= 1 and w <= 1:
-        return rgba.copy()
     nh, nw = max(1, h // 2), max(1, w // 2)
-    ph, pw = nh * 2, nw * 2
-    a = np.empty((ph, pw, rgba.shape[2]), dtype=np.float32)
-    a[:h, :w] = rgba
-    if ph > h:
-        a[h:, :w] = rgba[h - 1:h]
-    if pw > w:
-        a[:h, w:] = a[:h, w - 1:w]
-    if ph > h and pw > w:
-        a[h:, w:] = a[h - 1:h, w - 1:w]
-    a = a.reshape(nh, 2, nw, 2, -1).mean(axis=(1, 3))
-    return np.clip(a + 0.5, 0, 255).astype(np.uint8)
+    y1, x1 = int(h > 1), int(w > 1)
+    total = rgba[:2*nh:2, :2*nw:2].astype(np.uint16)
+    total += rgba[y1:2*nh:2, :2*nw:2]
+    total += rgba[:2*nh:2, x1:2*nw:2]
+    total += rgba[y1:2*nh:2, x1:2*nw:2]
+    return ((total + 2) // 4).astype(np.uint8)
 
 def _build_mips(rgba, count):
     out = [rgba]
@@ -556,15 +573,28 @@ def _is_srgb_space(img):
 def image_to_rgba(img):
     if bpy is None:
         raise RuntimeError("没有 bpy")
+
+    pixels = img.pixels
+    if not img.has_data:
+        try:
+            _ = pixels[0]
+        except (IndexError, RuntimeError):
+            pass
     w, h = img.size
+    if not img.has_data or not w or not h or len(pixels) != w * h * 4:
+        path = bpy.path.abspath(img.filepath, library=img.library) if img.filepath else img.name
+        raise ValueError(f'无法读取贴图「{img.name}」的像素：{path}')
     buf = np.empty(w * h * 4, dtype=np.float32)
-    img.pixels.foreach_get(buf)
-    a = buf.reshape(h, w, 4)[::-1].astype(np.float32, copy=True)
+    pixels.foreach_get(buf)
+    a = buf.reshape(h, w, 4)[::-1]
     if getattr(img, 'is_float', False) and _is_srgb_space(img):
         rgb = np.clip(a[..., :3], 0.0, None)
         a[..., :3] = np.where(rgb <= 0.0031308, rgb * 12.92,
                               1.055 * np.power(rgb, 1.0 / 2.4) - 0.055)
-    return np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    a *= 255.0
+    a += 0.5
+    np.clip(a, 0, 255, out=a)
+    return a.astype(np.uint8)
 
 if bpy is not None:
 

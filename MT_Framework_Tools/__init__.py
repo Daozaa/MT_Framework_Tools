@@ -1,7 +1,7 @@
 bl_info = {
     "name": "MT_Framework_Tools",
     "author": "Daze",
-    "version": (1, 4, 17),
+    "version": (1, 4, 28),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > MTFramework",
     "description": "MHGU 模型、材质图集与物理制作工具",

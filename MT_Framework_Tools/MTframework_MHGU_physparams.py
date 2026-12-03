@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import math
 import os
+from pathlib import Path
+import re
 import struct
 
 try:
@@ -11,6 +14,7 @@ except Exception:
     bpy = None
 
 from .MTframework_MHGU_phys import recalled_arc, remember_arc
+from .MTframework_MHGU_motion import calculate_chain
 
 HDR = 0x3C
 GROUP_SZ = 80
@@ -132,12 +136,15 @@ PHYS_PRESET_ITEMS = [(k, v[0], '') for k, v in PHYS_PRESETS.items()]
 def _region_key(names):
     text = ' '.join(str(n).lower() for n in names)
     if any(k in text for k in ('breast', 'bust', 'chest', '胸', '乳', '腹',
-                               'belly', 'hip', '臀')):
+                               'belly', 'hip', '臀')) or re.search(
+                                   r'(?<![a-z])(?:pelvis|butt|glutes?|pectoral)(?![a-z])', text):
         return 'body_soft'
     if any(k in text for k in ('fringe', 'bangs', 'front_hair', 'fronthair', '刘海', '前发', '前髪')):
         return 'fringe'
     if any(k in text for k in ('hair', 'ponytail', 'braid', '发', '髪', '辫')):
         return 'hair'
+    if re.search(r'\b(?:earring|earphone|headphone|ornament|tassel)s?\b|耳机|耳饰|耳飾|耳先', text):
+        return 'ribbon'
     if any(k in text for k in ('sleeve', '袖')):
         return 'sleeve'
     if any(k in text for k in ('tail', '尾')):
@@ -161,66 +168,15 @@ _REGION_INFO = {
     'other': ('通用', 'auto_other'),
 }
 
+def auto_chain_preset(names):
+    return _REGION_INFO[_region_key(names)][1]
+
 def auto_chain_values(names, positions):
-    region = _region_key(names)
-    label, preset_key = _REGION_INFO[region]
-    row = PHYS_PRESETS[preset_key]
-    _name, _grav, damp, spring, wind, trans, limit, reflect, angle, mass, elastic = row
-
-    grav = 0.0
-
-    length = 0.0
-    for i in range(len(positions) - 1):
-        a = positions[i]
-        b = positions[i + 1]
-        length += sum((float(b[k]) - float(a[k])) ** 2 for k in range(3)) ** 0.5
-    extent = max(0.0, min(1.0, (length - 20.0) / 120.0))
-
-    n = max(1, len(names))
-    complexity = max(extent, min(1.0, max(0, n - 3) / 5.0))
-    if region == 'fringe':
-
-        angle *= 1.0 - 0.20 * complexity
-    elif region in ('ribbon', 'cloth', 'sleeve'):
-
-        damp = max(damp, 0.20 + 0.12 * complexity)
-        spring = max(spring, 0.065 + 0.045 * complexity)
-        wind = min(wind, 0.45) * (1.0 - 0.30 * complexity)
-        trans = min(trans, 0.42) * (1.0 - 0.40 * complexity)
-        angle = min(angle, 1.10) * (1.0 - 0.25 * complexity)
-        mass *= 1.0 - 0.20 * complexity
-    elif region in ('hair', 'tail'):
-
-        damp += 0.12 * complexity
-        spring += 0.05 * complexity
-        wind *= 1.0 - 0.60 * complexity
-        trans *= 1.0 - 0.37 * complexity
-        angle *= 1.0 - 0.28 * complexity
-    elif region == 'body_soft':
-
-        damp = max(0.25, damp - 0.10 * extent)
-        trans = trans * (1.0 + 0.15 * extent)
-        spring = max(0.02, spring * (1.0 - 0.20 * extent))
-        angle = min(1.20, angle + 0.35 * extent)
-    else:
-        damp = max(0.03, min(1.0, damp * (1.0 - 0.18 * extent)))
-        spring = max(0.003, spring * (1.0 - 0.15 * extent))
-        trans = trans * (1.0 + 0.25 * extent)
-        angle = min(2.20, angle + 0.35 * extent)
-        mass = mass * (1.0 + 0.25 * extent)
-
-    values = []
-    for i in range(n):
-        t = (i / float(n - 1)) if n > 1 else 0.0
-        values.append((min(2.20, angle * (0.75 + 0.50 * t)),
-                       mass * (1.10 - 0.20 * t), elastic))
-    gp = ('自动·%s/%d节' % (label, n), grav, damp, spring, wind, trans,
-          limit, reflect, angle, mass, elastic)
-    return gp, values
+    return calculate_chain(_region_key(names), positions)
 
 def apply_preset(ctc, key, *, skip_locked=False):
     if key == AUTO_PRESET_KEY:
-        raise ValueError('“自动”只用于新建/重建物理链；已有 CTC 请选具体预设')
+        raise ValueError('已有 CTC 请用「计算并套用」或选择具体预设')
     key = normalize_preset_key(key)
     row = PHYS_PRESETS.get(key)
     if row is None:
@@ -242,9 +198,71 @@ def node_group_map(ctc):
         idx += cnt
     return node_group, group_nodes
 
+def compute_ctc(ctc, mod, names_by_id, regions_by_root=None, *, positions=None,
+                selected_ids=None, hunter=True):
+    from .MTframework_MHGU_physcustom import _parse
+    from .MTframework_MHGU_verify import _check_ctc
+
+    if issues := _check_ctc(ctc):
+        raise ValueError('；'.join(issues))
+    parsed = _parse(mod)
+    records = parsed['bones']
+    bones = {bone['id']: bone for bone in records}
+    points = {bone['id']: bone['world'] for bone in records}
+    if positions:
+        points.update(positions)
+    _, groups, nodes = read_params(ctc)
+    _, group_nodes = node_group_map(ctc)
+    offsets = parse_ctc(ctc)
+    result = bytearray(ctc)
+    expected, used = {}, {}
+    overrides = regions_by_root or {}
+    reference = max(10.0, math.dist(points[0], points[4])) if hunter and {0, 4} <= points.keys() else 36.0
+    for group, indices in group_nodes.items():
+        joint_ids = [nodes[i]['joint'] for i in indices]
+        if selected_ids is not None and not selected_ids.intersection(joint_ids):
+            continue
+
+        active = [i for i in indices if nodes[i]['angle'] != 0.0]
+        if not active:
+            continue
+        root = joint_ids[0]
+        if any(jid not in bones for jid in joint_ids):
+            raise ValueError('CTC 链 %d 引用了模板中不存在的骨，请重新登记或同步骨架' % root)
+        aliases = [name for jid in joint_ids for name in names_by_id.get(jid, ())]
+        region = overrides.get(root) or _region_key(aliases)
+        slot = bones[root]['parent']
+        direct_parent = records[slot]['id'] if slot < len(records) else None
+        if root not in overrides and hunter and direct_parent == 4 and nodes[indices[0]]['rot_mode'] == 2:
+            region = 'fringe'
+        if region == 'other' and root not in overrides and hunter:
+
+            drop = points[root][1] - points[joint_ids[-1]][1]
+            if direct_parent == 4 and drop > reference * 0.15:
+                region = 'hair'
+            elif direct_parent == 0 and drop > reference * 0.10:
+                region = 'cloth'
+        row, values = calculate_chain(region, [points[jid] for jid in joint_ids], reference)
+        _, _, damp, spring, wind, translation, *_ = row
+        goff = offsets['g_off'] + group * GROUP_SZ
+        struct.pack_into('<3f', result, goff + 32, 0.0, 0.0, 0.0)
+        struct.pack_into('<4f', result, goff + 48, damp, translation, spring, wind)
+        expected_nodes = {}
+        for i in active:
+            angle, mass, elastic = values[i - indices[0]]
+            node = nodes[i]
+            if node['rot_mode'] == 2:
+                angle = node['angle']
+            noff = offsets['n_off'] + i * CHAIN_SZ
+            struct.pack_into('<3f', result, noff + 80, angle, mass, elastic)
+            expected_nodes[node['joint']] = struct.unpack_from('<2f', result, noff + 80)
+        expected[root] = (damp, translation, spring, wind), expected_nodes
+        used[root] = region
+    return bytes(result), expected, used
+
 def apply_preset_selected(ctc, key, selected_ids):
     if key == AUTO_PRESET_KEY:
-        raise ValueError('“自动”只用于新建/重建物理链；已有 CTC 请选具体预设')
+        raise ValueError('已有 CTC 请用「计算并套用」或选择具体预设')
     key = normalize_preset_key(key)
     row = PHYS_PRESETS.get(key)
     if row is None:
@@ -315,7 +333,7 @@ if bpy is not None:
 
     def _register_props():
         S = bpy.types.Scene
-        S.MT_PhysGravity = FloatProperty(name="重力 Y", default=-850.0,
+        S.MT_PhysGravity = FloatProperty(name="重力 Y", default=0.0,
                                          description="负数向下，越大越沉（手感主旋钮）")
         S.MT_PhysDamping = FloatProperty(name="阻尼", default=0.18, min=0.0, max=10.0)
         S.MT_PhysSpring = FloatProperty(name="弹簧", default=0.015, min=0.0, max=10.0)
@@ -528,6 +546,129 @@ if bpy is not None:
             return act
         return arms[0] if arms else None
 
+    def _physics_geometry(context, arm):
+        from .MTframework_MHGU import get_armature_bone_name_map
+        from .MTframework_MHGU_physcustom import _parse
+        from .MTframework_MHGU_tpl import sync
+
+        path = sync(context, verbose=False)
+        if arm is None or not path or not Path(path).is_file():
+            raise ValueError('请先导入带骨架的 ARC，或登记当前模型的物理骨')
+        mod = Path(path).read_bytes()
+        data = _parse(mod)
+        by_slot = {int(slot): name for name, slot in get_armature_bone_name_map(arm).items()}
+        by_id = {int(jid): name for jid, name in arm.get('MT_PhysIdMap', {}).items()}
+        reverse = {}
+        for original, mapped in arm.get('MT_MmdBoneMap', {}).items():
+            reverse.setdefault(mapped, []).append(original)
+        edit = context.mode == 'EDIT_ARMATURE' and context.object == arm
+        rest = arm.data.edit_bones if edit else arm.data.bones
+        positions, aliases = {}, {}
+        scale = data['scale']
+        for row in data['bones']:
+            jid, slot = row['id'], row['slot']
+            name = by_id.get(jid) or by_slot.get(slot) or 'b_%d' % (slot + 1)
+            bone = rest.get(name)
+            if bone is None:
+                continue
+            head = arm.matrix_world @ (bone.head if edit else bone.head_local)
+            positions[jid] = (head.x * scale, head.z * scale, -head.y * scale)
+            aliases[jid] = (name, *reverse.get(name, ()))
+        if not positions:
+            raise ValueError('选中的骨架和 CTC 模板不匹配')
+        return mod, positions, aliases
+
+    class MT_OT_PhysCalculate(Operator):
+        bl_idname = 'mt_framework.phys_calculate'
+        bl_label = '计算并套用物理参数'
+        bl_description = '按实际部位、链段数和静止骨位计算，重力为 0，保留锁死节点与平面限位'
+        bl_options = {'REGISTER', 'UNDO'}
+
+        selected_only: BoolProperty(name='仅选中链', default=False)
+        region: EnumProperty(
+            name='部位', description='可为选中链指定部位，供以后重算时使用',
+            items=[('AUTO', '自动', '使用已指定的部位或识别链的部位')]
+                  + [(role, label, '') for role, (label, _) in _REGION_INFO.items()],
+            default='AUTO')
+
+        def draw(self, context):
+            self.layout.prop(self, 'selected_only')
+            if self.selected_only:
+                self.layout.prop(self, 'region')
+
+        def execute(self, context):
+            arm = _pick_armature(context)
+            arc, ctc = recalled_arc(context)
+            if not arc or not ctc:
+                self.report({'ERROR'}, '当前没有 CTC')
+                return {'CANCELLED'}
+            try:
+                mod, points, names = _physics_geometry(context, arm)
+                ids = _selected_phys_ids(context, arm, ctc) if self.selected_only else None
+                regions = {int(jid): str(role) for jid, role in arm.get('MT_CtcRegions', {}).items()}
+                manual = self.selected_only and self.region != 'AUTO'
+                if manual:
+                    _, _, nodes = read_params(ctc)
+                    _, chains = node_group_map(ctc)
+                    regions.update({nodes[row[0]]['joint']: self.region for row in chains.values()
+                                    if any(nodes[i]['joint'] in ids for i in row)})
+                hunter = 'otomo\\mod\\' not in arc.replace('/', '\\').lower() and not (
+                    Path(arc).name.lower() in ('b.arc', 'h.arc', 'w.arc'))
+                result, expected, roles = compute_ctc(ctc, mod, names, regions, positions=points,
+                                                       selected_ids=ids, hunter=hunter)
+                if not expected:
+                    raise ValueError('没有可计算的活动物理链，选中模式下请先选择链上的骨')
+            except (OSError, ValueError, KeyError, struct.error) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            remember_arc(context, arc, result)
+            if manual:
+                arm['MT_CtcRegions'] = {str(jid): role for jid, role in regions.items()}
+            print('[MT] 物理计算部位:', roles)
+            self.report({'INFO'}, '已计算 %d 条链 / %d 个活动节点，重力为 0'
+                        % (len(expected), sum(len(row[1]) for row in expected.values())))
+            return {'FINISHED'}
+
+    class MT_OT_PhysFringePlanar(Operator):
+        bl_idname = 'mt_framework.phys_fringe_planar'
+        bl_label = '刘海左右锁轴'
+        bl_description = '选中刘海根或链尾，限制前后摆动；支持直接挂头的两节点链'
+        bl_options = {'REGISTER', 'UNDO'}
+
+        angle: FloatProperty(name='左右摆幅（度）', default=14.0, min=1.0, max=45.0)
+        head_id: IntProperty(name='头骨游戏 ID', default=4, min=0, max=254)
+
+        def execute(self, context):
+            from .MTframework_MHGU_ctc_planar import fringe_frames
+            from .MTframework_MHGU_verify import _check_ctc
+
+            arm = _pick_armature(context)
+            arc, ctc = recalled_arc(context)
+            if not arc or not ctc:
+                self.report({'ERROR'}, '当前没有 CTC')
+                return {'CANCELLED'}
+            try:
+                if issues := _check_ctc(ctc):
+                    raise ValueError('；'.join(issues))
+                mod, points, _ = _physics_geometry(context, arm)
+                ids = _selected_phys_ids(context, arm, ctc)
+                _, _, nodes = read_params(ctc)
+                _, groups = node_group_map(ctc)
+                roots = {nodes[row[0]]['joint'] for row in groups.values()
+                         if any(nodes[i]['joint'] in ids for i in row)}
+                if not roots:
+                    raise ValueError('请选择已登记的刘海骨')
+                data, _ = fringe_frames(ctc, mod, roots, self.angle, self.head_id, positions=points)
+                regions = dict(arm.get('MT_CtcRegions', {}).items())
+                regions.update({str(root): 'fringe' for root in roots})
+            except (OSError, ValueError, KeyError, struct.error) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
+            remember_arc(context, arc, data)
+            arm['MT_CtcRegions'] = regions
+            self.report({'INFO'}, '刘海 %d 条链已限制为左右 ±%.1f°' % (len(roots), self.angle))
+            return {'FINISHED'}
+
     class MT_OT_PhysPresetApplySelected(Operator):
         bl_idname = "mt_framework.phys_preset_apply_selected"
         bl_label = "套用预设（选中骨）"
@@ -638,7 +779,8 @@ if bpy is not None:
 
     _classes = [MT_OT_PhysRead, MT_OT_PhysWrite,
                 MT_OT_PhysWriteSelected, MT_OT_PhysLockSelected,
-                MT_OT_PhysPresetApply, MT_OT_PhysPresetApplySelected]
+                MT_OT_PhysPresetApply, MT_OT_PhysPresetApplySelected,
+                MT_OT_PhysCalculate, MT_OT_PhysFringePlanar]
 
     def register():
         for c in _classes:
