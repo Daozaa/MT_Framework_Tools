@@ -54,4 +54,4 @@ LICENSE
 
 ## 许可
 
-MIT，见 `LICENSE`。
+GPL-3.0，见 `LICENSE`。Copyright (C) 2026 Daze。
